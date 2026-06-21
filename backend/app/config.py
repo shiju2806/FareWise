@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     flightapi_concurrency_limit: int = 5
     flightapi_default_credit_budget: int = 30000
     flightapi_credits_per_search: int = 1
+    # Month-calendar / price-history endpoints typically scan many dates and so
+    # bill more credits than a single-date search.
+    flightapi_credits_per_month_search: int = 5
     flightapi_request_timeout: int = 20
     # Per-leg fan-out cap for LIVE providers: the maximum number of upstream
     # price calls a single leg search may trigger across nearby airports x

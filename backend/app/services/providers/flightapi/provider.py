@@ -208,6 +208,26 @@ class FlightAPIProvider:
             current = current + timedelta(days=1)
         return results
 
+    async def _gated_upstream(self, key: str, company_id: uuid.UUID | None, credits: int, upstream):
+        """Run `upstream()` through the concurrency gate + credit budget gate,
+        coalescing concurrent identical calls. Refunds credits on failure.
+
+        Shared by the month/price-context endpoints so each gets the same cost
+        controls as single-date search once its client call is wired in.
+        """
+        async def _fetch():
+            async with concurrency_gate.slot():
+                if company_id is None:
+                    return await upstream()
+                await credit_budget_gate.reserve(company_id, credits=credits)
+                try:
+                    return await upstream()
+                except Exception:
+                    await credit_budget_gate.refund(company_id, credits=credits)
+                    raise
+
+        return await flight_coalescer.run(key, _fetch)
+
     async def search_month_prices(
         self,
         origin: str,
@@ -220,10 +240,43 @@ class FlightAPIProvider:
         currency: str = "USD",
         company_id: uuid.UUID | None = None,
     ) -> MonthPriceDict:
-        # Month calendar support needs a dedicated upstream endpoint to keep
-        # credit usage reasonable; stubbed for now.
-        _ = (origin, destination, year, month, cabin_class, company_id, settings)
-        return {}
+        # Pipeline (cache -> coalesce -> gate -> client) is ready; the upstream
+        # month endpoint is not wired yet, so short-circuit until it is.
+        if not flight_api_client.supports_month_calendar():
+            return {}
+
+        origin, destination, cabin = origin.upper(), destination.upper(), cabin_class.lower()
+        cached = await flight_cache.get_month_calendar(
+            company_id, origin, destination, year, month, cabin,
+            passengers=passengers, currency=currency,
+        )
+        if cached is not None:
+            return cached
+
+        key = flight_cache.month_calendar_key(
+            company_id, origin, destination, year, month, cabin,
+            passengers=passengers, currency=currency,
+        )
+
+        async def _upstream():
+            return await flight_api_client.search_month_cheapest(
+                origin, destination, year, month, cabin_class,
+                adults=passengers, currency=currency,
+            )
+
+        try:
+            result = await self._gated_upstream(
+                key, company_id, settings.flightapi_credits_per_month_search, _upstream
+            )
+        except CreditBudgetExceeded:
+            logger.warning("flightapi credit budget exceeded (month) company=%s", company_id)
+            return {}
+
+        await flight_cache.set_month_calendar(
+            company_id, origin, destination, year, month, cabin, result,
+            passengers=passengers, currency=currency,
+        )
+        return result
 
     async def search_month_matrix(
         self,
@@ -233,10 +286,45 @@ class FlightAPIProvider:
         month: int,
         cabin_class: str = "economy",
         *,
+        passengers: int = 1,
+        currency: str = "USD",
         company_id: uuid.UUID | None = None,
     ) -> list[MonthMatrixEntry]:
-        _ = (origin, destination, year, month, cabin_class, company_id)
-        return []
+        if not flight_api_client.supports_month_calendar():
+            return []
+
+        origin, destination, cabin = origin.upper(), destination.upper(), cabin_class.lower()
+        cached = await flight_cache.get_month_matrix(
+            company_id, origin, destination, year, month, cabin,
+            passengers=passengers, currency=currency,
+        )
+        if cached is not None:
+            return cached
+
+        key = flight_cache.month_matrix_key(
+            company_id, origin, destination, year, month, cabin,
+            passengers=passengers, currency=currency,
+        )
+
+        async def _upstream():
+            return await flight_api_client.search_month_matrix(
+                origin, destination, year, month, cabin_class,
+                adults=passengers, currency=currency,
+            )
+
+        try:
+            result = await self._gated_upstream(
+                key, company_id, settings.flightapi_credits_per_month_search, _upstream
+            )
+        except CreditBudgetExceeded:
+            logger.warning("flightapi credit budget exceeded (matrix) company=%s", company_id)
+            return []
+
+        await flight_cache.set_month_matrix(
+            company_id, origin, destination, year, month, cabin, result,
+            passengers=passengers, currency=currency,
+        )
+        return result
 
     async def get_price_context(
         self,
@@ -248,9 +336,39 @@ class FlightAPIProvider:
         *,
         company_id: uuid.UUID | None = None,
     ) -> PriceContextDict | None:
-        # Historical context requires the history endpoint; follow-up PR.
-        _ = (origin, destination, departure_date, cabin_class, current_price, company_id)
-        return None
+        if not flight_api_client.supports_price_history():
+            return None
+
+        origin, destination, cabin = origin.upper(), destination.upper(), cabin_class.lower()
+        date_iso = departure_date.isoformat()
+        # Currency does not vary historical context shape here; key on a fixed
+        # value so the cache is shared across request currencies.
+        cached = await flight_cache.get_price_context(
+            company_id, origin, destination, date_iso, cabin,
+        )
+        if cached is not None:
+            return cached
+
+        key = flight_cache.price_context_key(company_id, origin, destination, date_iso, cabin)
+
+        async def _upstream():
+            return await flight_api_client.get_price_history(
+                origin, destination, departure_date, cabin_class,
+            )
+
+        try:
+            result = await self._gated_upstream(
+                key, company_id, settings.flightapi_credits_per_month_search, _upstream
+            )
+        except CreditBudgetExceeded:
+            logger.warning("flightapi credit budget exceeded (ctx) company=%s", company_id)
+            return None
+
+        if result is not None:
+            await flight_cache.set_price_context(
+                company_id, origin, destination, date_iso, cabin, result,
+            )
+        return result
 
 
 flight_api_provider = FlightAPIProvider()

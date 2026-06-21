@@ -199,5 +199,65 @@ class FlightCache:
             ttl,
         )
 
+    # --- Month matrix (airline x date) ---
+
+    def month_matrix_key(
+        self, company_id: uuid.UUID | None, origin: str, dest: str,
+        year: int, month: int, cabin: str, *, passengers: int = 1, currency: str = "USD",
+    ) -> str:
+        return (
+            f"monthmatrix:{_CACHE_VERSION}:{_normalize(company_id)}:"
+            f"{origin}:{dest}:{year}:{month:02d}:{cabin}:{passengers}:{currency.upper()}"
+        )
+
+    async def get_month_matrix(
+        self, company_id: uuid.UUID | None, origin: str, dest: str,
+        year: int, month: int, cabin: str, *, passengers: int = 1, currency: str = "USD",
+    ) -> list[dict] | None:
+        return await cache_service.get(
+            self.month_matrix_key(company_id, origin, dest, year, month, cabin,
+                                   passengers=passengers, currency=currency)
+        )
+
+    async def set_month_matrix(
+        self, company_id: uuid.UUID | None, origin: str, dest: str,
+        year: int, month: int, cabin: str, data: list[dict],
+        ttl: int = TTL_MONTH_CALENDAR, *, passengers: int = 1, currency: str = "USD",
+    ) -> None:
+        await cache_service.set(
+            self.month_matrix_key(company_id, origin, dest, year, month, cabin,
+                                  passengers=passengers, currency=currency),
+            data, ttl,
+        )
+
+    # --- Price context (historical quartiles for a route/date) ---
+
+    def price_context_key(
+        self, company_id: uuid.UUID | None, origin: str, dest: str,
+        date_iso: str, cabin: str, *, currency: str = "USD",
+    ) -> str:
+        return (
+            f"pricectx:{_CACHE_VERSION}:{_normalize(company_id)}:"
+            f"{origin}:{dest}:{date_iso}:{cabin}:{currency.upper()}"
+        )
+
+    async def get_price_context(
+        self, company_id: uuid.UUID | None, origin: str, dest: str,
+        date_iso: str, cabin: str, *, currency: str = "USD",
+    ) -> dict | None:
+        return await cache_service.get(
+            self.price_context_key(company_id, origin, dest, date_iso, cabin, currency=currency)
+        )
+
+    async def set_price_context(
+        self, company_id: uuid.UUID | None, origin: str, dest: str,
+        date_iso: str, cabin: str, data: dict,
+        ttl: int = TTL_MONTH_CALENDAR, *, currency: str = "USD",
+    ) -> None:
+        await cache_service.set(
+            self.price_context_key(company_id, origin, dest, date_iso, cabin, currency=currency),
+            data, ttl,
+        )
+
 
 flight_cache = FlightCache()
