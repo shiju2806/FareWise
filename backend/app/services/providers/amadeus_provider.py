@@ -27,19 +27,23 @@ class AmadeusProvider:
     def is_available(self) -> bool:
         return bool(settings.amadeus_client_id)
 
-    async def search_flights(self, origin: str, destination: str, departure_date: date, cabin_class: str = "economy", *, company_id: uuid.UUID | None = None) -> list[dict]:
+    async def search_flights(self, origin: str, destination: str, departure_date: date, cabin_class: str = "economy", *, passengers: int = 1, currency: str = "USD", company_id: uuid.UUID | None = None) -> list[dict]:
         from app.services.amadeus_client import amadeus_client
+        # NOTE: Amadeus client does not yet accept a request currency — offers
+        # come back in the API's default currency. `currency` is threaded for
+        # protocol/cache parity; wiring it into the request is a follow-up.
         return await amadeus_client.search_flight_offers(
             origin=origin, destination=destination,
             departure_date=departure_date, cabin_class=cabin_class,
+            adults=passengers,
         )
 
-    async def search_flights_date_range(self, origin: str, destination: str, start_date: date, end_date: date, cabin_class: str = "economy", *, company_id: uuid.UUID | None = None) -> dict[str, list[dict]]:
+    async def search_flights_date_range(self, origin: str, destination: str, start_date: date, end_date: date, cabin_class: str = "economy", *, passengers: int = 1, currency: str = "USD", company_id: uuid.UUID | None = None) -> dict[str, list[dict]]:
         """No native Amadeus equivalent — concurrent search_flights per date."""
         tasks = {}
         current = start_date
         while current <= end_date:
-            tasks[current.isoformat()] = self.search_flights(origin, destination, current, cabin_class, company_id=company_id)
+            tasks[current.isoformat()] = self.search_flights(origin, destination, current, cabin_class, passengers=passengers, currency=currency, company_id=company_id)
             current += timedelta(days=1)
 
         keys = list(tasks.keys())
@@ -53,7 +57,7 @@ class AmadeusProvider:
                 results[key] = result
         return results
 
-    async def search_month_prices(self, origin: str, destination: str, year: int, month: int, cabin_class: str = "economy", *, company_id: uuid.UUID | None = None) -> dict[str, dict]:
+    async def search_month_prices(self, origin: str, destination: str, year: int, month: int, cabin_class: str = "economy", *, passengers: int = 1, currency: str = "USD", company_id: uuid.UUID | None = None) -> dict[str, dict]:
         from app.services.amadeus_client import amadeus_client
         first_of_month = date(year, month, 1)
         raw = await amadeus_client.search_cheapest_dates(origin, destination, first_of_month)

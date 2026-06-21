@@ -55,6 +55,14 @@ class Settings(BaseSettings):
     flightapi_default_credit_budget: int = 30000
     flightapi_credits_per_search: int = 1
     flightapi_request_timeout: int = 20
+    # Per-leg fan-out cap for LIVE providers: the maximum number of upstream
+    # price calls a single leg search may trigger across nearby airports x
+    # dates. Prevents one broad search from draining the monthly budget.
+    # Ignored for historical providers (DB1B = one SQL per route pair).
+    search_max_live_calls_per_leg: int = 60
+    # Warn (in response metadata) when a tenant's remaining monthly credits
+    # fall at or below this level.
+    flightapi_low_credit_threshold: int = 500
 
     # DB1B Historical Data (MVP primary flight data source)
     db1b_enabled: bool = True

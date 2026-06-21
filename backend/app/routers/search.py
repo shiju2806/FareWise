@@ -428,6 +428,7 @@ async def get_month_calendar(
             month=month,
             cabin_class=leg.cabin_class,
             existing_dates=existing_dates,
+            passengers=leg.passengers,
             company_id=user.company_id,
         )
     except Exception as e:

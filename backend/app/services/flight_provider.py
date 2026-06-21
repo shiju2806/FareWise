@@ -67,26 +67,32 @@ class _FlightProviderProxy:
 
     async def search_flights(
         self, origin: str, destination: str, departure_date: date,
-        cabin_class: str = "economy", *, company_id: uuid.UUID | None = None,
+        cabin_class: str = "economy", *, passengers: int = 1, currency: str = "USD",
+        company_id: uuid.UUID | None = None,
     ) -> list[dict]:
         return await self._ensure_provider().search_flights(
-            origin, destination, departure_date, cabin_class, company_id=company_id,
+            origin, destination, departure_date, cabin_class,
+            passengers=passengers, currency=currency, company_id=company_id,
         )
 
     async def search_flights_date_range(
         self, origin: str, destination: str, start_date: date, end_date: date,
-        cabin_class: str = "economy", *, company_id: uuid.UUID | None = None,
+        cabin_class: str = "economy", *, passengers: int = 1, currency: str = "USD",
+        company_id: uuid.UUID | None = None,
     ) -> dict[str, list[dict]]:
         return await self._ensure_provider().search_flights_date_range(
-            origin, destination, start_date, end_date, cabin_class, company_id=company_id,
+            origin, destination, start_date, end_date, cabin_class,
+            passengers=passengers, currency=currency, company_id=company_id,
         )
 
     async def search_month_prices(
         self, origin: str, destination: str, year: int, month: int,
-        cabin_class: str = "economy", *, company_id: uuid.UUID | None = None,
+        cabin_class: str = "economy", *, passengers: int = 1, currency: str = "USD",
+        company_id: uuid.UUID | None = None,
     ) -> dict[str, dict]:
         return await self._ensure_provider().search_month_prices(
-            origin, destination, year, month, cabin_class, company_id=company_id,
+            origin, destination, year, month, cabin_class,
+            passengers=passengers, currency=currency, company_id=company_id,
         )
 
     async def search_month_matrix(

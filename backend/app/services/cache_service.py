@@ -77,21 +77,18 @@ class CacheService:
             return False
 
     # Typed helpers
-
-    def flight_key(self, origin: str, dest: str, date: str, cabin: str) -> str:
-        return f"flights:{origin}:{dest}:{date}:{cabin}"
+    #
+    # NOTE: per-tenant flight and month-calendar caching lives in
+    # app.services.flight_cache.FlightCache — the single namespace keyed by
+    # company + passengers + currency. Do NOT re-add untenanted flight helpers
+    # here; they previously collided with the tenant-aware keys and dropped
+    # passengers/currency from the key.
 
     def calendar_key(self, origin: str, dest: str, center_date: str) -> str:
         return f"calendar:{origin}:{dest}:{center_date}"
 
     def airport_key(self, city: str) -> str:
         return f"airports:{city.lower()}"
-
-    async def get_flights(self, origin: str, dest: str, date: str, cabin: str) -> list[dict] | None:
-        return await self.get(self.flight_key(origin, dest, date, cabin))
-
-    async def set_flights(self, origin: str, dest: str, date: str, cabin: str, data: list[dict]):
-        await self.set(self.flight_key(origin, dest, date, cabin), data, TTL_FLIGHT_PRICES)
 
     async def get_calendar(self, origin: str, dest: str, center_date: str) -> list[dict] | None:
         return await self.get(self.calendar_key(origin, dest, center_date))
@@ -116,9 +113,6 @@ class CacheService:
     def advisor_key(self, search_id: str) -> str:
         return f"advisor:{search_id}"
 
-    def month_calendar_key(self, origin: str, dest: str, year: int, month: int, cabin: str) -> str:
-        return f"monthcal:{origin}:{dest}:{year}:{month:02d}:{cabin}"
-
     async def get_analytics(self, city_code: str, direction: str = "ARRIVING") -> dict | None:
         return await self.get(self.analytics_key(city_code, direction))
 
@@ -130,12 +124,6 @@ class CacheService:
 
     async def set_advisor(self, search_id: str, data: dict):
         await self.set(self.advisor_key(search_id), data, TTL_ADVISOR)
-
-    async def get_month_calendar(self, origin: str, dest: str, year: int, month: int, cabin: str) -> dict | None:
-        return await self.get(self.month_calendar_key(origin, dest, year, month, cabin))
-
-    async def set_month_calendar(self, origin: str, dest: str, year: int, month: int, cabin: str, data: dict):
-        await self.set(self.month_calendar_key(origin, dest, year, month, cabin), data, TTL_MONTH_CALENDAR)
 
     # Price metrics (historical quartiles)
 

@@ -43,19 +43,19 @@ class CompositeProvider:
             return await getattr(self._fallback, method_name)(*args, **kwargs)
         return empty_result
 
-    async def search_flights(self, origin: str, destination: str, departure_date: date, cabin_class: str = "economy", *, company_id: uuid.UUID | None = None) -> list[dict]:
+    async def search_flights(self, origin: str, destination: str, departure_date: date, cabin_class: str = "economy", *, passengers: int = 1, currency: str = "USD", company_id: uuid.UUID | None = None) -> list[dict]:
         return await self._try_primary_then_fallback(
-            "search_flights", origin, destination, departure_date, cabin_class, empty_result=[], company_id=company_id,
+            "search_flights", origin, destination, departure_date, cabin_class, empty_result=[], passengers=passengers, currency=currency, company_id=company_id,
         )
 
-    async def search_flights_date_range(self, origin: str, destination: str, start_date: date, end_date: date, cabin_class: str = "economy", *, company_id: uuid.UUID | None = None) -> dict[str, list[dict]]:
+    async def search_flights_date_range(self, origin: str, destination: str, start_date: date, end_date: date, cabin_class: str = "economy", *, passengers: int = 1, currency: str = "USD", company_id: uuid.UUID | None = None) -> dict[str, list[dict]]:
         return await self._try_primary_then_fallback(
-            "search_flights_date_range", origin, destination, start_date, end_date, cabin_class, empty_result={}, company_id=company_id,
+            "search_flights_date_range", origin, destination, start_date, end_date, cabin_class, empty_result={}, passengers=passengers, currency=currency, company_id=company_id,
         )
 
-    async def search_month_prices(self, origin: str, destination: str, year: int, month: int, cabin_class: str = "economy", *, company_id: uuid.UUID | None = None) -> dict[str, dict]:
+    async def search_month_prices(self, origin: str, destination: str, year: int, month: int, cabin_class: str = "economy", *, passengers: int = 1, currency: str = "USD", company_id: uuid.UUID | None = None) -> dict[str, dict]:
         return await self._try_primary_then_fallback(
-            "search_month_prices", origin, destination, year, month, cabin_class, empty_result={}, company_id=company_id,
+            "search_month_prices", origin, destination, year, month, cabin_class, empty_result={}, passengers=passengers, currency=currency, company_id=company_id,
         )
 
     async def search_month_matrix(self, origin: str, destination: str, year: int, month: int, cabin_class: str = "economy", *, company_id: uuid.UUID | None = None) -> list[dict]:
