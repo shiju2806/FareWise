@@ -54,6 +54,75 @@ class FlightAPIClient:
     def is_configured(self) -> bool:
         return bool(settings.flightapi_api_key)
 
+    # ------------------------------------------------------------------
+    # Capability flags
+    #
+    # Single-date one-way search is wired end-to-end. The month-calendar and
+    # price-history endpoints are not yet implemented against the live API, so
+    # the provider pipeline (cache + coalesce + gates) is in place but
+    # short-circuits on these flags until the HTTP calls below are filled in.
+    # Flip a flag to True once its `_call_*` method is implemented.
+    # ------------------------------------------------------------------
+
+    def supports_month_calendar(self) -> bool:
+        return False
+
+    def supports_price_history(self) -> bool:
+        return False
+
+    async def search_month_cheapest(
+        self,
+        origin: str,
+        destination: str,
+        year: int,
+        month: int,
+        cabin_class: str = "economy",
+        adults: int = 1,
+        currency: str = "USD",
+    ) -> dict[str, dict]:
+        """Cheapest price per day for a whole month, as {date_iso: {min_price,
+        has_direct, option_count, source}}.
+
+        TODO(flightapi): wire to the FlightAPI month/calendar endpoint and
+        normalize the response here. Gate `supports_month_calendar()` to True
+        once implemented. See https://docs.flightapi.io/ for the endpoint path.
+        """
+        raise NotImplementedError("FlightAPI month-calendar endpoint not wired yet")
+
+    async def search_month_matrix(
+        self,
+        origin: str,
+        destination: str,
+        year: int,
+        month: int,
+        cabin_class: str = "economy",
+        adults: int = 1,
+        currency: str = "USD",
+    ) -> list[dict[str, Any]]:
+        """Airline x date matrix for a month, as a list of
+        {airline_code, airline_name, date, price, stops}.
+
+        TODO(flightapi): wire to the FlightAPI endpoint and normalize here.
+        Gate `supports_month_calendar()` to True once implemented.
+        """
+        raise NotImplementedError("FlightAPI month-matrix endpoint not wired yet")
+
+    async def get_price_history(
+        self,
+        origin: str,
+        destination: str,
+        departure_date: date,
+        cabin_class: str = "economy",
+        currency: str = "USD",
+    ) -> dict[str, Any] | None:
+        """Historical price quartiles for a route/date, as {min, max, median,
+        ...}. Returns None when unavailable.
+
+        TODO(flightapi): wire to the FlightAPI price-history endpoint and
+        normalize here. Gate `supports_price_history()` to True once done.
+        """
+        raise NotImplementedError("FlightAPI price-history endpoint not wired yet")
+
     async def search_one_way(
         self,
         origin: str,

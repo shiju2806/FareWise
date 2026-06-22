@@ -26,9 +26,11 @@ async def get_trip_audit(
     user: User = Depends(get_current_user),
 ):
     """Complete audit trail for a trip."""
+    # Tenant scoping even for admins — an admin cannot read another company's
+    # audit trail (consistent with the approvals router).
     result = await db.execute(
         select(Trip)
-        .where(Trip.id == trip_id)
+        .where(Trip.id == trip_id, Trip.company_id == user.company_id)
         .options(selectinload(Trip.legs))
     )
     trip = result.scalar_one_or_none()

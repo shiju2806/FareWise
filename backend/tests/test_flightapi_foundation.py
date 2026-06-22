@@ -220,6 +220,37 @@ def test_flight_cache_month_calendar_key_shape():
     assert ":2026:05:" in k
 
 
+def test_flight_cache_key_separates_passengers():
+    """A 1-pax and 4-pax search must not share a cache entry."""
+    cid = uuid.uuid4()
+    k1 = flight_cache.flight_key(cid, "JFK", "LAX", "2026-05-01", "economy", passengers=1)
+    k4 = flight_cache.flight_key(cid, "JFK", "LAX", "2026-05-01", "economy", passengers=4)
+    assert k1 != k4
+
+
+def test_flight_cache_key_separates_currency():
+    """USD and EUR requests must not share a cache entry."""
+    cid = uuid.uuid4()
+    usd = flight_cache.flight_key(cid, "JFK", "LAX", "2026-05-01", "economy", currency="USD")
+    eur = flight_cache.flight_key(cid, "JFK", "LAX", "2026-05-01", "economy", currency="EUR")
+    assert usd != eur
+
+
+def test_flight_cache_currency_is_case_normalized():
+    cid = uuid.uuid4()
+    lower = flight_cache.flight_key(cid, "JFK", "LAX", "2026-05-01", "economy", currency="eur")
+    upper = flight_cache.flight_key(cid, "JFK", "LAX", "2026-05-01", "economy", currency="EUR")
+    assert lower == upper
+
+
+def test_month_calendar_key_separates_passengers_and_currency():
+    cid = uuid.uuid4()
+    base = flight_cache.month_calendar_key(cid, "JFK", "LAX", 2026, 5, "economy", passengers=1, currency="USD")
+    pax = flight_cache.month_calendar_key(cid, "JFK", "LAX", 2026, 5, "economy", passengers=2, currency="USD")
+    cur = flight_cache.month_calendar_key(cid, "JFK", "LAX", 2026, 5, "economy", passengers=1, currency="EUR")
+    assert base != pax != cur and base != cur
+
+
 # ---------------------------------------------------------------------------
 # FlightAPIProvider pipeline — cache + coalesce + gates + client
 # ---------------------------------------------------------------------------
@@ -252,7 +283,7 @@ async def test_provider_refunds_credits_on_upstream_failure(monkeypatch):
     # Bypass cache (always miss) and use a fresh coalescer to avoid state
     # leaking across tests.
     cache_mock = AsyncMock()
-    cache_mock.get_flights.return_value = None
+    cache_mock.get_flights_entry.return_value = (None, False)  # SWR miss
     cache_mock.flight_key.return_value = "test-key"
     monkeypatch.setattr(provider_module, "flight_cache", cache_mock)
     monkeypatch.setattr(provider_module, "flight_coalescer", RequestCoalescer())

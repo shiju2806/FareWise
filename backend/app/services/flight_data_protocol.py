@@ -43,9 +43,17 @@ class FlightDataProvider(Protocol):
         departure_date: date,
         cabin_class: str = "economy",
         *,
+        passengers: int = 1,
+        currency: str = "USD",
         company_id: uuid.UUID | None = None,
     ) -> list[FlightDict]:
-        """Search flights for a single date."""
+        """Search flights for a single date.
+
+        `passengers` and `currency` are part of the price identity: live
+        providers price per passenger and in a requested currency, so they are
+        threaded through to both the upstream call and the cache key. Historical
+        providers (DB1B) may ignore them.
+        """
         ...
 
     async def search_flights_date_range(
@@ -56,6 +64,8 @@ class FlightDataProvider(Protocol):
         end_date: date,
         cabin_class: str = "economy",
         *,
+        passengers: int = 1,
+        currency: str = "USD",
         company_id: uuid.UUID | None = None,
     ) -> dict[str, list[FlightDict]]:
         """Search flights across a date range. Returns {date_iso: [flights]}."""
@@ -69,6 +79,8 @@ class FlightDataProvider(Protocol):
         month: int,
         cabin_class: str = "economy",
         *,
+        passengers: int = 1,
+        currency: str = "USD",
         company_id: uuid.UUID | None = None,
     ) -> MonthPriceDict:
         """Get cheapest price per day for an entire month."""

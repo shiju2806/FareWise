@@ -11,13 +11,34 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
+from app.data.currency import get_currency_for_airport
 from app.models.search_log import FlightOption, SearchLog
 from app.models.trip import Trip, TripLeg
 from app.services.airport_service import airport_service
-from app.services.cache_service import cache_service
+from app.services.flight_cache import flight_cache
+from app.services.flight_credit_monitor import credit_monitor
 from app.services.scoring_engine import Weights, score_flights, slider_to_weights
 
 logger = logging.getLogger(__name__)
+
+
+# Provider provenance — surfaced so the UI and savings reports can be honest
+# about whether prices are live/bookable or historical estimates. `is_live`
+# flags providers that return real, currently-bookable fares.
+_PROVIDER_PROVENANCE: dict[str, tuple[str, bool]] = {
+    "db1b": ("db1b_historical", False),
+    "amadeus": ("amadeus", True),
+    "flightapi": ("flightapi_live", True),
+    "composite": ("composite_db1b_amadeus", False),
+}
+
+
+def _provider_provenance() -> tuple[str, bool]:
+    """Return (label, is_live) for the configured flight data provider."""
+    from app.config import settings
+    name = getattr(settings, "flight_data_provider", "db1b")
+    return _PROVIDER_PROVENANCE.get(name, (name, False))
 
 
 class SearchOrchestrator:
@@ -67,35 +88,58 @@ class SearchOrchestrator:
             for d in range(-flex, flex + 1)
         ]
 
-        # 3. Group dates by route pair and execute batch queries
+        # 3. Group dates by route pair for batch queries
         all_flights: list[dict] = []
-        airports_searched = set()
 
-        # Group dates by (origin, dest) pair for batch DB1B queries
+        primary_key = (leg.origin_airport, leg.destination_airport)
         route_pairs: dict[tuple[str, str], list[tuple[date, bool, bool]]] = {}
-        search_tasks = []  # Still needed for metadata (dates_searched)
         for orig in origin_airports:
             for dest in dest_airports:
                 if orig == dest:
                     continue
-                airports_searched.add(orig)
-                airports_searched.add(dest)
-                is_primary_pair = (orig == leg.origin_airport and dest == leg.destination_airport)
+                is_primary_pair = (orig, dest) == primary_key
                 search_dates = primary_dates if is_primary_pair else flex_dates
-                pair_key = (orig, dest)
-                route_pairs[pair_key] = [
+                route_pairs[(orig, dest)] = [
                     (d, not is_primary_pair, d != leg.preferred_date)
                     for d in search_dates
                 ]
-                for d in search_dates:
-                    search_tasks.append((orig, dest, d, leg.cabin_class, leg.passengers,
-                                         not is_primary_pair, d != leg.preferred_date))
+
+        # Provider provenance drives both the fan-out budget and the live/historical
+        # labels surfaced to the UI.
+        data_source, is_live_pricing = _provider_provenance()
+
+        # Pre-flight credit health for live, tenant-scoped searches (alerts admins
+        # on exhaustion; surfaces remaining/low/degraded into metadata).
+        credit_status = await credit_monitor.assess(db, company_id, is_live=is_live_pricing)
+
+        # Per-leg fan-out budget — cap how many live upstream calls one search can
+        # trigger across nearby airports x dates. No-op for historical providers.
+        route_pairs, fanout_info = self._apply_fanout_budget(
+            route_pairs, primary_key,
+            max_calls=settings.search_max_live_calls_per_leg,
+            enabled=is_live_pricing,
+        )
+
+        # Derive search metadata from the (possibly pruned) plan.
+        airports_searched: set[str] = set()
+        search_tasks = []  # used for dates_searched metadata
+        for (orig, dest), dates_info in route_pairs.items():
+            airports_searched.add(orig)
+            airports_searched.add(dest)
+            for d, is_alt_ap, is_alt_dt in dates_info:
+                search_tasks.append((orig, dest, d, leg.cabin_class, leg.passengers,
+                                     is_alt_ap, is_alt_dt))
+
+        # Request/cache currency is derived from the origin airport — consistent
+        # with how policy + savings pick their display currency.
+        request_currency = get_currency_for_airport(leg.origin_airport)
 
         # Execute batch queries per route pair (1 SQL query per pair instead of 1 per date)
         pair_coros = [
             self._batch_search_pair(
                 orig, dest, dates_info, leg.cabin_class, leg.passengers,
-                company_id=company_id,
+                company_id=company_id, currency=request_currency,
+                is_live=is_live_pricing,
             )
             for (orig, dest), dates_info in route_pairs.items()
         ]
@@ -256,6 +300,10 @@ class SearchOrchestrator:
                 "dates_searched": all_searched_dates,
                 "cached": False,
                 "search_time_ms": elapsed_ms,
+                "data_source": data_source,
+                "is_live_pricing": is_live_pricing,
+                "fanout": fanout_info,
+                **credit_status.as_metadata(),
             },
         }
         if anchor:
@@ -382,6 +430,54 @@ class SearchOrchestrator:
     # --- Private helpers ---
 
     @staticmethod
+    def _apply_fanout_budget(
+        route_pairs: dict[tuple[str, str], list],
+        primary_key: tuple[str, str],
+        *,
+        max_calls: int,
+        enabled: bool,
+    ) -> tuple[dict[tuple[str, str], list], dict]:
+        """Cap the number of live upstream calls a single leg search may trigger.
+
+        For live providers (one upstream call per date per route pair), a broad
+        nearby-airport x date search can balloon into hundreds of billed calls.
+        This keeps the primary route pair in full and greedily retains nearby
+        pairs until the budget is reached, dropping the rest. No-op when
+        `enabled` is False (historical providers cost one SQL per pair).
+        """
+        estimated = sum(len(v) for v in route_pairs.values())
+
+        if not enabled or estimated <= max_calls:
+            return route_pairs, {
+                "trimmed": False,
+                "live_calls_estimated": estimated if enabled else 0,
+            }
+
+        pruned: dict[tuple[str, str], list] = {}
+        running = 0
+        if primary_key in route_pairs:
+            pruned[primary_key] = route_pairs[primary_key]
+            running = len(route_pairs[primary_key])
+
+        dropped = 0
+        for key, dates in route_pairs.items():
+            if key == primary_key:
+                continue
+            if running + len(dates) <= max_calls:
+                pruned[key] = dates
+                running += len(dates)
+            else:
+                dropped += 1
+
+        return pruned, {
+            "trimmed": True,
+            "live_calls_estimated": running,
+            "live_calls_unbudgeted": estimated,
+            "pairs_dropped": dropped,
+            "max_calls_per_leg": max_calls,
+        }
+
+    @staticmethod
     def _parse_iso(s: str) -> datetime | None:
         """Parse ISO datetime string to datetime object."""
         if not s:
@@ -400,18 +496,33 @@ class SearchOrchestrator:
         passengers: int,
         *,
         company_id: uuid.UUID | None = None,
+        currency: str = "USD",
+        is_live: bool = False,
     ) -> list[dict]:
-        """Search all dates for a single route pair using one batch DB1B query.
+        """Search all dates for a single route pair.
 
-        Uses DB1B historical data. Returns empty for dates outside DB1B range.
+        Live providers own their own cache (with stale-while-revalidate), credit
+        gate, and coalescing, so for them we delegate the whole date span and do
+        no orchestrator-level caching — keeping a single cache layer. Historical
+        providers (DB1B) have no provider cache, so the orchestrator caches each
+        date in the tenant-aware flight_cache keyed by company + pax + currency.
         """
-        # Check cache for each date first
+        if is_live:
+            return await self._search_pair_live(
+                origin, destination, dates_info, cabin_class,
+                passengers=passengers, currency=currency, company_id=company_id,
+            )
+
+        # Historical path: orchestrator-managed cache (no SWR — DB1B is stable).
         cached_flights: list[dict] = []
         uncached_dates: list[tuple[date, bool, bool]] = []
 
         for d, is_alt_ap, is_alt_dt in dates_info:
             date_str = d.isoformat()
-            cached = await cache_service.get_flights(origin, destination, date_str, cabin_class)
+            cached = await flight_cache.get_flights(
+                company_id, origin, destination, date_str, cabin_class,
+                passengers=passengers, currency=currency,
+            )
             if cached is not None:
                 for f in cached:
                     f["is_alternate_airport"] = is_alt_ap
@@ -432,6 +543,7 @@ class SearchOrchestrator:
                 min(d for d, _, _ in uncached_dates),
                 max(d for d, _, _ in uncached_dates),
                 cabin_class,
+                passengers=passengers, currency=currency,
                 company_id=company_id,
             )
         except Exception as e:
@@ -439,7 +551,7 @@ class SearchOrchestrator:
 
         flights: list[dict] = list(cached_flights)
 
-        # Process each uncached date from DB1B results
+        # Process each uncached date from provider results
         for d, is_alt_ap, is_alt_dt in uncached_dates:
             date_str = d.isoformat()
             date_flights = batch_results.get(date_str, [])
@@ -449,76 +561,53 @@ class SearchOrchestrator:
                     f["is_alternate_airport"] = is_alt_ap
                     f["is_alternate_date"] = is_alt_dt
                 flights.extend(date_flights)
-                await cache_service.set_flights(origin, destination, date_str, cabin_class, date_flights)
+                await flight_cache.set_flights(
+                    company_id, origin, destination, date_str, cabin_class, date_flights,
+                    passengers=passengers, currency=currency,
+                )
             else:
-                # No DB1B data for this date — cache empty to avoid re-querying
-                await cache_service.set_flights(origin, destination, date_str, cabin_class, [])
+                # No data for this date — negative-cache to avoid re-querying
+                # (and, on live providers, re-paying for) a dead route/date.
+                await flight_cache.set_flights(
+                    company_id, origin, destination, date_str, cabin_class, [],
+                    passengers=passengers, currency=currency,
+                )
 
         return flights
 
-    async def _search_with_timeout(
+    async def _search_pair_live(
         self,
         origin: str,
         destination: str,
-        departure_date: date,
+        dates_info: list[tuple[date, bool, bool]],
         cabin_class: str,
-        adults: int,
-        is_alt_airport: bool,
-        is_alt_date: bool,
+        *,
+        passengers: int,
+        currency: str,
+        company_id: uuid.UUID | None,
     ) -> list[dict]:
-        """Wrapper around _search_with_cache with a 20s timeout."""
+        """Delegate a route pair to a live provider (owns cache/SWR/gating)."""
+        from app.services.flight_provider import flight_provider
+
+        batch_results: dict[str, list[dict]] = {}
         try:
-            return await asyncio.wait_for(
-                self._search_with_cache(
-                    origin, destination, departure_date, cabin_class, adults,
-                    is_alt_airport=is_alt_airport, is_alt_date=is_alt_date,
-                ),
-                timeout=20.0,
-            )
-        except asyncio.TimeoutError:
-            logger.warning(f"Search timeout for {origin}->{destination} on {departure_date}")
-            return []
-
-    async def _search_with_cache(
-        self,
-        origin: str,
-        destination: str,
-        departure_date: date,
-        cabin_class: str,
-        adults: int,
-        is_alt_airport: bool,
-        is_alt_date: bool,
-    ) -> list[dict]:
-        """Search with cache layer. DB1B only."""
-        date_str = departure_date.isoformat()
-
-        # Check cache
-        cached = await cache_service.get_flights(origin, destination, date_str, cabin_class)
-        if cached is not None:
-            for f in cached:
-                f["is_alternate_airport"] = is_alt_airport
-                f["is_alternate_date"] = is_alt_date
-            return cached
-
-        # Primary flight data (DB1B / Amadeus / Composite — configured via env)
-        flights = []
-        try:
-            from app.services.flight_provider import flight_provider
-            flights = await flight_provider.search_flights(
-                origin, destination, departure_date, cabin_class
+            batch_results = await flight_provider.search_flights_date_range(
+                origin, destination,
+                min(d for d, _, _ in dates_info),
+                max(d for d, _, _ in dates_info),
+                cabin_class,
+                passengers=passengers, currency=currency,
+                company_id=company_id,
             )
         except Exception as e:
-            logger.warning(f"Flight search failed for {origin}-{destination}: {e}")
+            logger.warning(f"Live provider search failed for {origin}-{destination}: {e}")
 
-        # Tag with flags
-        for f in flights:
-            f["is_alternate_airport"] = is_alt_airport
-            f["is_alternate_date"] = is_alt_date
-
-        # Cache results (only cache non-empty to avoid poisoning)
-        if flights:
-            await cache_service.set_flights(origin, destination, date_str, cabin_class, flights)
-
+        flights: list[dict] = []
+        for d, is_alt_ap, is_alt_dt in dates_info:
+            for f in batch_results.get(d.isoformat(), []):
+                f["is_alternate_airport"] = is_alt_ap
+                f["is_alternate_date"] = is_alt_dt
+                flights.append(f)
         return flights
 
     @staticmethod
@@ -583,11 +672,17 @@ class SearchOrchestrator:
         cabin_class: str,
         existing_dates: dict | None = None,
         *,
+        passengers: int = 1,
         company_id: uuid.UUID | None = None,
     ) -> dict:
-        """Fetch cheapest prices for every day in a month from DB1B."""
-        # Check month calendar cache
-        cached = await cache_service.get_month_calendar(origin, destination, year, month, cabin_class)
+        """Fetch cheapest prices for every day in a month from the provider."""
+        request_currency = get_currency_for_airport(origin)
+
+        # Check month calendar cache (tenant-aware, keyed by pax + currency)
+        cached = await flight_cache.get_month_calendar(
+            company_id, origin, destination, year, month, cabin_class,
+            passengers=passengers, currency=request_currency,
+        )
         if cached:
             return cached
 
@@ -606,6 +701,8 @@ class SearchOrchestrator:
                 year=year,
                 month=month,
                 cabin_class=cabin_class,
+                passengers=passengers,
+                currency=request_currency,
                 company_id=company_id,
             )
             for d, entry in provider_data.items():
@@ -630,8 +727,11 @@ class SearchOrchestrator:
 
         result = {"dates": dates_data, "month_stats": month_stats}
 
-        # Cache the month calendar
-        await cache_service.set_month_calendar(origin, destination, year, month, cabin_class, result)
+        # Cache the month calendar (tenant-aware, keyed by pax + currency)
+        await flight_cache.set_month_calendar(
+            company_id, origin, destination, year, month, cabin_class, result,
+            passengers=passengers, currency=request_currency,
+        )
 
         return result
 
@@ -745,7 +845,7 @@ class SearchOrchestrator:
             elapsed_ms = int((time.monotonic() - start_time) * 1000)
             prices = [f["price"] for f in flights] if flights else [0]
 
-            provider = "db1b_historical"
+            provider, _is_live = _provider_provenance()
 
             search_log = SearchLog(
                 trip_leg_id=leg.id,

@@ -317,20 +317,29 @@ class ApprovalService:
             db, trip, selections, flights, legs, user.role
         )
 
-        # 3. Check for blocking violations
-        if evaluation.blocks and not violation_justifications:
-            return {
-                "error": "blocking_violations",
-                "detail": "Trip cannot be submitted due to policy violations",
-                "blocks": [
-                    {
-                        "policy_name": b.policy_name,
-                        "message": b.details,
-                        "policy_id": b.policy_id,
-                    }
-                    for b in evaluation.blocks
-                ],
-            }
+        # 3. Check for blocking violations — every blocking policy must have its
+        #    own non-empty justification. A justification dict that omits (or
+        #    blanks) any blocking policy_id does NOT clear the block; otherwise a
+        #    traveler could bypass all hard blocks with a single unrelated entry.
+        if evaluation.blocks:
+            justifications = violation_justifications or {}
+            unjustified = [
+                b for b in evaluation.blocks
+                if not (justifications.get(str(b.policy_id)) or "").strip()
+            ]
+            if unjustified:
+                return {
+                    "error": "blocking_violations",
+                    "detail": "Trip cannot be submitted due to policy violations",
+                    "blocks": [
+                        {
+                            "policy_name": b.policy_name,
+                            "message": b.details,
+                            "policy_id": b.policy_id,
+                        }
+                        for b in unjustified
+                    ],
+                }
 
         # 4. Save violation justifications
         if violation_justifications:
