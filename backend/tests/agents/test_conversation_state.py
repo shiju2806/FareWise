@@ -112,8 +112,8 @@ class TestFromPartialTrip:
 class TestVersioning:
     """State versioning resets agent-internal state on mismatch."""
 
-    def test_current_version_is_4(self):
-        assert STATE_VERSION == 4
+    def test_current_version_is_5(self):
+        assert STATE_VERSION == 5
 
     def test_current_version_preserved(self):
         state = ConversationState(
